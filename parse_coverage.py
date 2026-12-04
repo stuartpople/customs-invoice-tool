@@ -338,6 +338,143 @@ def harvest_hs_rows(
     return items
 
 
+_AMOUNT_TOKEN_RE = re.compile(
+    r'(?<![\d.,])(\d{1,3}(?:[ \u00a0\u202f]\d{3})+[.,]\d{2}|\d+[.,]\d{2})(?!\d)'
+)
+# Lines that print totals/charges — an amount on these is never a product row
+_TOTAL_LIKE_RE = re.compile(
+    r'\btotal|sub-?total|freight|carriage|dil\s*chrg|packing|goods\s+value|'
+    r'invoice|\bvat\b|\btax\b|discount|balance|amount\s+due|\bcharges?\b',
+    re.IGNORECASE,
+)
+_UOM_WORDS = {'EA', 'PCS', 'PC', 'SET', 'KG', 'BAG', 'BOX', 'PK', 'PACK', 'M', 'REEL', 'ROLL', 'GBP', 'USD', 'EUR'}
+
+
+def amount_gap(items: List[Dict], text: str) -> Optional[float]:
+    """Money the printed invoice total has that the parsed lines do not explain.
+
+    Uses the same carriage-aware logic as ``coverage_warnings`` and only reports
+    a gap when that check would also raise its "rows are probably missing" warning.
+    """
+    inv_total = invoice_total_hint(text)
+    if not inv_total or inv_total <= 1:
+        return None
+    line_sum = items_total(items)
+    carriage = _carriage_charges_sum(text) or 0.0
+    gap = round(inv_total - line_sum - carriage, 2)
+    if gap <= 0:
+        return None
+    if abs(inv_total - line_sum) <= 5 or gap / inv_total <= 0.02:
+        return None
+    if carriage and abs(inv_total - (line_sum + carriage)) <= max(5.0, inv_total * 0.02):
+        return None
+    return gap
+
+
+def _row_description_near(lines: List[str], idx: int, amount_line: str, amount_span) -> str:
+    """Description from the amount's own line, else the nearest text line above it."""
+    own = (amount_line[:amount_span[0]] + ' ' + amount_line[amount_span[1]:]).strip(' |-~_')
+    own = re.sub(r'\s+', ' ', own)
+    if re.search(r'[A-Za-z]{3,}', own):
+        return own
+    for j in range(idx - 1, max(-1, idx - 9), -1):
+        cand = (lines[j] or '').strip()
+        if not cand or _JUNK_LINE_RE.search(cand) or _TOTAL_LIKE_RE.search(cand):
+            continue
+        if cand.upper() in _UOM_WORDS or re.fullmatch(r'[\d.,\s]+', cand):
+            continue
+        if re.search(r'[A-Za-z]{3,}', cand) and len(cand) >= 8:
+            return cand
+    return ''
+
+
+def harvest_amount_gap_rows(
+    lines: List[str],
+    gap: float,
+    *,
+    pad_hs,
+    page_at,
+    existing_keys: Optional[Set[Tuple]] = None,
+    currency: str = 'GBP',
+) -> List[Dict]:
+    """Recover the row whose printed amount equals the invoice-total gap.
+
+    Only acts when exactly one place in the document carries that amount (vertical
+    layouts repeat unit/amount on adjacent lines, which counts as one place). The
+    row is always flagged for review: the description and HS are best-effort.
+    """
+    existing_keys = existing_keys or set()
+    hits: List[Tuple[int, str, Tuple[int, int]]] = []
+    for i, raw in enumerate(lines):
+        line = (raw or '').strip()
+        if not line or _JUNK_LINE_RE.search(line) or _TOTAL_LIKE_RE.search(line):
+            continue
+        for m in _AMOUNT_TOKEN_RE.finditer(line):
+            val = parse_money(m.group(1))
+            if val is not None and abs(val - gap) < 0.005:
+                hits.append((i, line, m.span()))
+                break
+    if not hits:
+        return []
+    # Vertical layouts print unit price and amount as bare adjacent lines ("102,22" /
+    # "102,22"): those count as one place. Full rows with descriptions never merge.
+    def _is_bare(hit: Tuple[int, str, Tuple[int, int]]) -> bool:
+        _, text_line, (s, e) = hit
+        return text_line.strip() == text_line[s:e].strip()
+
+    clusters: List[List[Tuple[int, str, Tuple[int, int]]]] = []
+    for h in hits:
+        if (
+            clusters
+            and _is_bare(h)
+            and _is_bare(clusters[-1][-1])
+            and h[0] - clusters[-1][-1][0] <= 2
+        ):
+            clusters[-1].append(h)
+        else:
+            clusters.append([h])
+    if len(clusters) != 1:
+        return []
+    idx, line, span = clusters[0][0]
+
+    best_hs: Optional[Tuple[int, str]] = None
+    for j in range(max(0, idx - 8), min(len(lines), idx + 9)):
+        for hm in _HS_RE.finditer(lines[j] or ''):
+            if is_commodity_hs(hm.group(1)):
+                dist = abs(j - idx)
+                if best_hs is None or dist < best_hs[0]:
+                    best_hs = (dist, hm.group(1))
+    hs_code = pad_hs(best_hs[1]) if best_hs else ''
+
+    description = _row_description_near(lines, idx, line, span) or f'Line recovered for amount {gap:.2f}'
+    cand = {
+        'line_number': '',
+        'stock_number': '',
+        'description': description,
+        'quantity': '1',
+        'uom': 'EA',
+        'unit_value': f'{gap:.2f}',
+        'total_value': f'{gap:.2f}',
+        'currency': currency,
+        'commodity_code': hs_code,
+        'country_of_origin': 'GB',
+        'net_weight': '',
+        'unit_weight': '',
+        'hs_code': hs_code,
+        'pages': [page_at(idx)],
+        'confidence': 0.6,
+        'needs_review': True,
+        'review_notes': (
+            f'Recovered: printed amount {gap:.2f} matches the invoice total gap '
+            f'(lines did not add up). Check description, quantity and HS.'
+        ),
+        'raw_text': line[:200],
+    }
+    if item_key(cand) in existing_keys:
+        return []
+    return [cand]
+
+
 def coverage_warnings(
     items: List[Dict],
     text: str,

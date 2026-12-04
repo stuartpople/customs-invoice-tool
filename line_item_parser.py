@@ -749,8 +749,10 @@ class LineItemParser:
         try:
             from parse_coverage import (
                 cn8 as _cn8,
+                amount_gap,
                 coverage_warnings,
                 extract_cpc_code,
+                harvest_amount_gap_rows,
                 extract_invoice_number,
                 harvest_hs_rows,
                 invoice_total_hint,
@@ -802,6 +804,28 @@ class LineItemParser:
             items = self._postprocess_items(items, source_text=all_text or "")
             doc_hs, parsed_hs, warnings = coverage_warnings(items, all_text)
             missing = doc_hs - parsed_hs
+
+        # Lines do not add up to the invoice total: look for the printed amount that
+        # makes up the difference (exactly one place in the document) and recover it.
+        gap_amount = amount_gap(items, all_text)
+        if gap_amount:
+            recovered = harvest_amount_gap_rows(
+                lines,
+                gap_amount,
+                pad_hs=_pad,
+                page_at=_page,
+                existing_keys={item_key(it) for it in items},
+                currency=currency,
+            )
+            if recovered:
+                print(f"[Coverage] {format_type} gap {gap_amount:.2f} matched a printed line — recovered it")
+                for rw in recovered:
+                    rw["item_number"] = str(len(items) + 1)
+                    rw["line_number"] = rw["item_number"]
+                    items.append(rw)
+                items = self._postprocess_items(items, source_text=all_text or "")
+                doc_hs, parsed_hs, warnings = coverage_warnings(items, all_text)
+                missing = doc_hs - parsed_hs
 
         # Dedicated parsers own known layouts for speed, but must not strand
         # incomplete results: if HS codes or money totals are still short, let
