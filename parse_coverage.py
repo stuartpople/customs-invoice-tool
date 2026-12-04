@@ -136,7 +136,8 @@ def document_commodity_codes(text: str) -> Set[str]:
 def parse_money(token: str) -> Optional[float]:
     if not token:
         return None
-    t = token.strip()
+    # European / UK-printed amounts: "2 953,37", "1 216,66", thin/nbsp spaces
+    t = re.sub(r'[\s\u00a0\u2009\u202f]', '', token.strip())
     if t.count(',') == 1 and '.' not in t:
         t = t.replace(',', '.')
     else:
@@ -149,18 +150,22 @@ def parse_money(token: str) -> Optional[float]:
 
 def invoice_total_hint(text: str) -> Optional[float]:
     """Best-effort invoice grand total from footer text."""
+    # Money capture: "1,234.56", "2 953,37" (European/space thousands), or "1500".
+    money = r'(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{2})?|[\d,]+(?:\.\d{2})?|\d+,\d{2})'
     patterns = (
-        r'Total\s+Value\s*£?\s*([\d,]+(?:\.\d{2})?)',
-        r'Total\s+(?:GBP|USD|EUR)\s+Incl\.?\s*VAT\s*([\d,]+(?:\.\d{2})?)',
-        r'Tax\s+Exclusive(?:\s+Value)?[^\d]{0,40}([\d,]+(?:\.\d{2})?)',
-        r'(?:Grand\s+)?Invoice\s+Total[^\d]{0,20}([\d,]+(?:\.\d{2})?)',
+        r'Total\s+Value\s*£?\s*' + money,
+        r'Total\s+(?:GBP|USD|EUR)\s+Incl\.?\s*VAT\s*' + money,
+        r'Tax\s+Exclusive(?:\s+Value)?[^\d]{0,40}' + money,
+        r'(?:Grand\s+)?Invoice\s+Total[^\d]{0,20}' + money,
         # ATI: amount often printed on the line above the "Invoice Total" label
-        r'([\d,]+(?:\.\d{2})?)\s*(?:\n|\r\n?)\s*Invoice\s+Total\b',
-        r'Goods\s+Value[^\d]{0,20}([\d,]+(?:\.\d{2})?)',
-        r'Total\s+Ex\s+Works[^\d]{0,20}([\d,]+(?:\.\d{2})?)',
-        r'Total\s+CPT[^\d]{0,20}([\d,]+(?:\.\d{2})?)',
+        money + r'\s*(?:\n|\r\n?)\s*Invoice\s+Total\b',
+        # IKF / European footer: amount printed a few lines above "Name of Signatory" / "Invoice Total"
+        r'(\d{1,3}(?:[ \u00a0\u202f]\d{3})+,\d{2})\s*\n(?:[^\n]*\n){0,6}?\s*Invoice\s+Total\b',
+        r'Goods\s+Value[^\d]{0,20}' + money,
+        r'Total\s+Ex\s+Works[^\d]{0,20}' + money,
+        r'Total\s+CPT[^\d]{0,20}' + money,
         r'Total\s+(?:GBP|USD|EUR)\s*:?\s*([\d,]+\.\d{2})',
-        r'Tax Exclusive\s+([\d,]+(?:\.\d{2})?)',
+        r'Tax Exclusive\s+' + money,
     )
     found: List[float] = []
     blob = text or ''
@@ -175,8 +180,14 @@ def invoice_total_hint(text: str) -> Optional[float]:
             val = parse_money(arrow_tot.group(g))
             if val and val > 0:
                 found.append(val)
+    def _plausible(raw: str) -> bool:
+        # "Page 1 of 1", item counts etc. are not totals: need cents or 3+ digits
+        return bool(re.search(r'[.,]\d{2}$', raw.strip())) or len(re.sub(r'\D', '', raw)) >= 3
+
     for pat in patterns:
         for m in re.finditer(pat, blob, re.IGNORECASE):
+            if not _plausible(m.group(1)):
+                continue
             val = parse_money(m.group(1))
             if val and val > 0:
                 found.append(val)
@@ -185,10 +196,12 @@ def invoice_total_hint(text: str) -> Optional[float]:
     # Multi-invoice PDFs (e.g. Tintometer batch): sum distinct labeled Invoice Totals
     inv_totals = []
     for m in re.finditer(
-        r'Invoice\s+Total\s*£?\s*([\d,]+(?:\.\d{2})?)',
+        r'Invoice\s+Total\s*£?\s*' + money,
         blob,
         re.IGNORECASE,
     ):
+        if not _plausible(m.group(1)):
+            continue
         val = parse_money(m.group(1))
         if val and val > 0:
             inv_totals.append(val)
@@ -388,7 +401,8 @@ def _carriage_charges_sum(text: str) -> Optional[float]:
         r'Packing\s*(?:&|and)?\s*Handling\s*(?:Charges?)?[^0-9]{0,20}([\d,]+\.\d{2})',
         # Require "Freight charge(s)" — plain "Air Freight" is a shipment method
         # and the next digits are often a MAWB prefix (235-77355633), not money.
-        r'\bFreight\s+Charges?[^0-9]{0,20}([\d,]+\.\d{2})',
+        # Also European print ("Freight charge\n450,00", "2 953,37")
+        r'\bFreight\s+Charges?[^0-9]{0,20}(\d{1,3}(?:[ \u00a0\u202f]\d{3})*[.,]\d{2}|[\d,]+\.\d{2})',
     ):
         for m in re.finditer(pat, text, re.IGNORECASE):
             v = parse_money(m.group(1))

@@ -1745,7 +1745,11 @@ class LineItemParser:
     
     def _is_ikf_stock_number(self, line: str) -> bool:
         s = (line or '').strip()
-        if not s or len(s) < 5 or ' ' in s:
+        if not s or len(s) < 3 or ' ' in s:
+            return False
+        # Short codes ("BS23") are valid stock numbers when they carry a digit;
+        # plain short words ("Set", "Kit") in descriptions are not.
+        if len(s) < 5 and not re.search(r'\d', s):
             return False
         return bool(re.match(r'^[A-Za-z0-9][A-Za-z0-9\-]*$', s))
 
